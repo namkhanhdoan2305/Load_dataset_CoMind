@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-import comind_source as source
+from comind_loader import source
 
 
 class Response(io.BytesIO):

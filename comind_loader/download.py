@@ -1,9 +1,5 @@
-"""Select exactly the required CoMind files and verify local downloads.
+"""Select exact CoMind payloads and verify resumable downloads."""
 
-Shared by the REACT++ pipeline and CPU synchronization/audit tools.
-"""
-
-import fnmatch
 import json
 import os
 from pathlib import Path
@@ -11,7 +7,7 @@ import random
 import shutil
 import time
 
-import comind_source as source
+from . import source
 
 GROUPS = {
     "leader_video": ["mp4s/leader_trimmed_sync.mp4"],
@@ -22,14 +18,24 @@ GROUPS = {
                     "transcripts/helper_trimmed_sync_transcript.json"],
 }
 
+OPTIONAL_GROUPS = {
+    "leader_calibration": ["mps_leader_trimmed_vrs/slam/online_calibration.jsonl"],
+}
 ANNOTATIONS = ["dataset_joint_attention_consolidated.json",
                "dataset_scoia_consolidated.json", "dataset_handover_consolidated.json"]
 
 
-def select_sessions(count=30, seed=42):
-    if not 1 <= count <= len(source.TRAIN_IDS):
-        raise ValueError(f"Choose between 1 and {len(source.TRAIN_IDS)} train sessions")
-    ids = sorted(source.TRAIN_IDS)
+def select_sessions(count=30, seed=42, split="train"):
+    """Select a reproducible prefix of an official split; None selects all."""
+    splits = {"train": source.TRAIN_IDS, "test": source.TEST_IDS,
+              "all": source.TRAIN_IDS + source.TEST_IDS}
+    if split not in splits:
+        raise ValueError("split must be train, test or all")
+    ids = sorted(splits[split])
+    if count is None:
+        count = len(ids)
+    if isinstance(count, bool) or not isinstance(count, int) or not 1 <= count <= len(ids):
+        raise ValueError(f"Choose between 1 and {len(ids)} {split} sessions")
     random.Random(seed).shuffle(ids)
     return ids[:count]
 
@@ -47,32 +53,50 @@ def retry(operation, attempts=4):
             time.sleep(delay)
 
 
+def annotation_manifest(base_url=source.DEFAULT_BASE_URL):
+    manifest = retry(lambda: source.fetch_manifest(
+        base_url, "annotations", 60, dest_subpath="annotations"))
+    available = {entry["path"] for entry in manifest["files"]}
+    if not set(ANNOTATIONS).issubset(available):
+        raise ValueError("Required consolidated annotation files are missing from source")
+    source.filter_manifest_files([manifest], ANNOTATIONS, [])
+    return manifest
+
+
+def recording_manifest(rid, base_url=source.DEFAULT_BASE_URL, allow_missing=True):
+    if not source.UUID_RE.fullmatch(rid):
+        raise ValueError(f"Invalid recording ID: {rid!r}")
+    manifest = retry(lambda: source.fetch_manifest(base_url, rid, 60))
+    available = {entry["path"] for entry in manifest["files"]}
+    missing_files = [path for files in GROUPS.values() for path in files if path not in available]
+    missing = [name for name, paths in GROUPS.items() if any(p in missing_files for p in paths)]
+    missing_optional = [name for name, paths in OPTIONAL_GROUPS.items()
+                        if any(p not in available for p in paths)]
+    manifest["missing_modalities"] = missing
+    manifest["missing_files"] = missing_files
+    manifest["missing_optional_modalities"] = missing_optional
+    if missing:
+        print(f"MISSING {rid}: {', '.join(missing)}", flush=True)
+        if not allow_missing:
+            raise ValueError("Missing required modalities; set allow_missing=True explicitly")
+    patterns = [p for group in (GROUPS | OPTIONAL_GROUPS).values() for p in group]
+    source.filter_manifest_files([manifest], patterns, [])
+    if not manifest["files"]:
+        raise ValueError(f"No selected files for {rid}")
+    return manifest
+
+
 def make_plan(ids, base_url=source.DEFAULT_BASE_URL, allow_missing=False, show_files=False, *, failures=None):
-    """Read manifests and report recording-specific failures when a batch requests it."""
+    """Return the exact downloads; collect recording failures when requested."""
     if not ids or len(ids) != len(set(ids)):
         raise ValueError("Choose a nonempty list of unique recording IDs")
-    patterns = [p for group in GROUPS.values() for p in group]
     plan = []
     for index, rid in enumerate(ids, 1):
         if not source.UUID_RE.fullmatch(rid):
             raise ValueError(f"Invalid recording ID: {rid!r}")
         try:
-            man = retry(lambda: source.fetch_manifest(base_url, rid, 60))
-            paths = [entry["path"] for entry in man["files"]]
-            missing_files = [pattern for pats in GROUPS.values() for pattern in pats
-                             if not any(fnmatch.fnmatchcase(path, pattern) for path in paths)]
-            missing = [name for name, pats in GROUPS.items() if any(p in missing_files for p in pats)]
-            if missing:
-                print(f"MISSING {rid}: {', '.join(missing)}", flush=True)
-                if not allow_missing:
-                    raise ValueError("Missing modalities. Inspect the manifest or set "
-                                     "allow_missing=True explicitly")
-            man["missing_modalities"] = missing
-            man["missing_files"] = missing_files
-            source.filter_manifest_files([man], patterns, [])
-            if not man["files"]:
-                raise ValueError(f"No selected files for {rid}")
-        except (OSError, ValueError, KeyError, TypeError) as exc:
+            man = recording_manifest(rid, base_url, allow_missing)
+        except (OSError, ValueError, KeyError, TypeError, source.DownloadError) as exc:
             if failures is None:
                 raise
             failures[rid] = {"stage": "manifest", "error_type": type(exc).__name__, "error": str(exc)}
@@ -85,12 +109,7 @@ def make_plan(ids, base_url=source.DEFAULT_BASE_URL, allow_missing=False, show_f
         if show_files:
             for entry in man["files"]:
                 print(f"  {entry['path']} ({entry['size'] / 1e6:.3f} MB)")
-    annotations = retry(lambda: source.fetch_manifest(
-        base_url, "annotations", 60, dest_subpath="annotations"))
-    available_annotations = {entry["path"] for entry in annotations["files"]}
-    if not set(ANNOTATIONS).issubset(available_annotations):
-        raise ValueError("Required consolidated annotation files are missing from source")
-    source.filter_manifest_files([annotations], ANNOTATIONS, [])
+    annotations = annotation_manifest(base_url)
     if show_files:
         for entry in annotations["files"]:
             print(f"  annotations/{entry['path']} ({entry['size'] / 1e6:.3f} MB)")
@@ -103,11 +122,18 @@ def make_plan(ids, base_url=source.DEFAULT_BASE_URL, allow_missing=False, show_f
 
 
 def download_verified(man, entry, dest, base_url):
+    dest = Path(dest)
+    if not entry.get("hash"):
+        raise ValueError(f"Source manifest has no hash for {entry['path']}")
     part = Path(str(dest) + ".part")
-    if (not dest.exists() and part.exists() and part.stat().st_size == entry["size"]
-            and entry["hash"] is not None
-            and source.file_digest(part, man["hash_algorithm"]) == entry["hash"]):
-        os.replace(part, dest)
+    # Interrupted writes may already contain all bytes. Verify them before
+    # promotion; a corrupt complete partial must not request Range at EOF.
+    if part.exists() and part.stat().st_size >= entry["size"]:
+        if (not dest.exists() and part.stat().st_size == entry["size"]
+                and source.file_digest(part, man["hash_algorithm"]) == entry["hash"]):
+            os.replace(part, dest)
+        else:
+            part.unlink()
     url = source.build_url(base_url, man["url_id"], entry["path"])
     last_report = time.monotonic()
 
@@ -123,7 +149,7 @@ def download_verified(man, entry, dest, base_url):
         source.download_file(url, str(dest), entry["size"],
                              report_progress, retries=4, timeout=60)
         digest = source.file_digest(dest, man["hash_algorithm"])
-        if entry["hash"] is None or digest == entry["hash"]:
+        if digest == entry["hash"]:
             return
         dest.unlink()
         if attempt == 1:
@@ -141,7 +167,7 @@ def write_json_atomic(path, data):
 def grouped_destination(target, man, entry):
     if man["url_id"] == "annotations":
         return Path(target) / "annotations" / entry["path"]
-    group = next(name for name, paths in GROUPS.items() if entry["path"] in paths)
+    group = next(name for name, paths in (GROUPS | OPTIONAL_GROUPS).items() if entry["path"] in paths)
     return Path(target) / "recordings" / man["url_id"] / group / Path(entry["path"]).name
 
 
@@ -190,6 +216,7 @@ def split_annotations(plan, target):
             if rid == "annotations":
                 continue
             data = {"recording_id": rid, "source_file": original,
+                    "source_split": ("train" if rid in source.TRAIN_IDS else "test" if rid in source.TEST_IDS else None),
                     "dataset_version": payload.get("dataset_version"),
                     "file_timestamp": payload.get("file_timestamp"),
                     "recording_present_in_source": rid in payload["data"],

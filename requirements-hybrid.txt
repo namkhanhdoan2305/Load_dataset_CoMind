@@ -1,0 +1,4 @@
+-r requirements.txt
+# Optional frozen REACT++ semantic relation model (CUDA 12/cuDNN 9).
+onnxruntime-gpu[cuda,cudnn]==1.26.0
+huggingface-hub>=0.34,<3

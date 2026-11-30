@@ -3,7 +3,6 @@
 Reads only bounded MP4/VRS metadata ranges. Never infers video zero from a CSV.
 """
 
-import argparse
 import csv
 import json
 import math
@@ -12,9 +11,9 @@ import re
 import struct
 import urllib.request
 
-import comind_source as source
-from comind_data import retry, write_json_atomic
-from time_contract import clock_id
+from . import source
+from .download import retry, write_json_atomic
+from .clock import clock_id
 
 
 PROFILE = "comind_mp4_description_vrs_rgb_v1"
@@ -226,6 +225,8 @@ def prepare_clock(recording, manifest, base_url=source.DEFAULT_BASE_URL, *, allo
     sensor_hashes = {key: entries[path]["hash"] for key, path in sensor_paths.items() if path in entries}
     transcript_hashes = {role: entries[path]["hash"] for role in ("leader", "helper")
                          if (path := f"transcripts/{role}_trimmed_sync_transcript.json") in entries}
+    calibration_path = "mps_leader_trimmed_vrs/slam/online_calibration.jsonl"
+    calibration_hash = entries.get(calibration_path, {}).get("hash")
     path = recording / "sensor-clock.json"
     if path.exists():
         saved = json.loads(path.read_text())
@@ -236,8 +237,10 @@ def prepare_clock(recording, manifest, base_url=source.DEFAULT_BASE_URL, *, allo
                 and saved.get("clock_id") == clock_id(rid)):
             proof = saved["anchor_checks"]
             verify_anchors(saved["video"], proof["first_rgb_device_ns"], proof["last_rgb_device_ns"])
-            if saved.get("source_transcript_sha256") != transcript_hashes:
+            if (saved.get("source_transcript_sha256") != transcript_hashes
+                    or saved.get("source_calibration_sha256") != calibration_hash):
                 saved["source_transcript_sha256"] = transcript_hashes
+                saved["source_calibration_sha256"] = calibration_hash
                 write_json_atomic(path, saved)
             return saved
     readers = {key: RangeReader(source.build_url(base_url, rid, paths[key]), row["size"],
@@ -259,6 +262,7 @@ def prepare_clock(recording, manifest, base_url=source.DEFAULT_BASE_URL, *, allo
                "source_paths": paths, "source_hashes": {k: row["hash"] for k, row in selected.items()},
                "source_sensor_sha256": sensor_hashes,
                "source_transcript_sha256": transcript_hashes,
+               "source_calibration_sha256": calibration_hash,
                "hash_algorithm": manifest["hash_algorithm"], "anchor_checks": proof,
                "metadata_bytes_read": {k: r.bytes_read for k, r in readers.items()},
                "physical_audio_video_alignment_verified": False,
@@ -362,6 +366,17 @@ class SensorAligner:
         self.mapping = json.loads(path.read_text()) if path.exists() else None
         self.video = {}
         self.samplers, self.stats, self.source_hashes = {}, {}, {}
+        calibration = self.recording / "leader_calibration/online_calibration.jsonl"
+        calibration_digest = source.file_digest(calibration) if calibration.is_file() else None
+        expected_calibration = (self.mapping or {}).get("source_calibration_sha256")
+        self.calibration = {
+            "path": "leader_calibration/online_calibration.jsonl",
+            "present": calibration.is_file(), "sha256": calibration_digest,
+            "source_sha256": expected_calibration,
+            "source_hash_verified": bool(calibration_digest and calibration_digest == expected_calibration),
+            "spatial_projection_verified": False,
+            "note": "Raw calibration retained when available; gaze/hand-to-camera projection not established.",
+        }
         sources = [("gaze", "leader_gaze/general_eye_gaze.csv", JOIN_POLICY["gaze_max_age_us"]),
                    ("hands", "leader_hands/hand_tracking_results.csv", JOIN_POLICY["hand_max_age_us"])]
         for name, file, _ in sources:
@@ -405,7 +420,11 @@ class SensorAligner:
         if human_graph.get("source_video_sha256") != self.mapping["source_hashes"]["mp4"]:
             raise ValueError("Sensor clock source hash differs from the leader graph's MP4")
         video = self.mapping["video"]
-        pts_us = human_graph.get("source_pts_us", human_graph["time_us"])
+        # Match an observation's actual source frame and never look past the
+        # retained step, even when timestamp rounding differs slightly.
+        pts_us = min(step_time_us, human_graph.get("source_pts_us", step_time_us))
+        if not isinstance(pts_us, int) or pts_us < 0:
+            raise ValueError("Invalid leader source PTS")
         cutoff = video["origin_device_ns"] + pts_us * 1000
         if video["mapping_kind"] == "per_frame_device_ns":
             cutoff = min(cutoff, video["frame_device_ns"][human_graph["source_frame_index"]])
@@ -437,6 +456,7 @@ class SensorAligner:
         return {"clock_mapping_verified": self.mapping is not None,
                 "all_sensor_sources_present": all(stats["present"] for stats in self.stats.values()),
                 "join_policy": JOIN_POLICY, "modalities": self.stats, "source_csv_sha256": self.source_hashes,
+                "calibration": self.calibration,
                 "clock_mapping_sha256": source.file_digest(self.recording / "sensor-clock.json") if self.mapping else None,
                 "note": "Missing/stale samples stay null; invalid hands are masked, no forward fill of valid pose. "
                         "Clock alignment is distinct from tracking validity or physical AV verification."}
@@ -450,26 +470,3 @@ class SensorAligner:
 
     def __exit__(self, *args):
         self.close()
-
-
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("recording", help="Recording directory on Drive; can retrofit without rerunning SGG")
-    parser.add_argument("--prepare-only", action="store_true", help="Verify clock metadata without requiring completed graphs")
-    args = parser.parse_args()
-    recording = Path(args.recording)
-    manifest = source.fetch_manifest(source.DEFAULT_BASE_URL, recording.name, 60)
-    prepare_clock(recording, manifest)
-    if args.prepare_only:
-        print("Sensor clock prepared; aligned gaze/hand features are exported when paired graphs are complete")
-        return
-    from sgg_pipeline import link_graph_views, write_sync_report
-    target = recording.parent.parent
-    write_sync_report(target, recording.name)
-    link_graph_views(target, recording.name)
-    from belief_data import export_recording
-    print(json.dumps(export_recording(recording), indent=2))
-
-
-if __name__ == "__main__":
-    main()

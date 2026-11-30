@@ -6,8 +6,8 @@ import tempfile
 import unittest
 from unittest import mock
 
-import comind_data as data
-import comind_source as source
+from comind_loader import download as data
+from comind_loader import source
 
 
 class SubsetTests(unittest.TestCase):
@@ -17,6 +17,11 @@ class SubsetTests(unittest.TestCase):
         self.assertEqual(len(set(ids)), 30)
         self.assertFalse(set(ids).intersection(source.TEST_IDS))
         self.assertEqual(ids[0], "8ee6c694-38be-4a90-ad5a-75ef4449e972")
+
+    def test_official_test_split_remains_disjoint(self):
+        ids = data.select_sessions(None, split="test")
+        self.assertEqual(set(ids), set(source.TEST_IDS))
+        self.assertFalse(set(ids).intersection(source.TRAIN_IDS))
 
     def test_invalid_session_counts_are_rejected(self):
         for count in (0, 56):
@@ -45,6 +50,16 @@ class DownloadTests(unittest.TestCase):
             data.download_verified(self.manifest, self.entry, self.target, "https://example.invalid")
         self.assertEqual(self.target.read_bytes(), self.payload)
         self.assertEqual(download.call_count, 2)
+
+    def test_complete_corrupt_partial_is_discarded_not_resumed_at_eof(self):
+        part = Path(str(self.target) + ".part")
+        part.write_bytes(b"x" * len(self.payload))
+        def fetch(url, path, *args, **kwargs):
+            self.assertFalse(part.exists())
+            Path(path).write_bytes(self.payload)
+        with mock.patch.object(source, "download_file", side_effect=fetch):
+            data.download_verified(self.manifest, self.entry, self.target, "https://example.invalid")
+        self.assertEqual(self.target.read_bytes(), self.payload)
 
     def test_complete_partial_is_promoted_without_network(self):
         Path(str(self.target) + ".part").write_bytes(self.payload)

@@ -8,8 +8,8 @@ import tempfile
 import unittest
 from unittest import mock
 
-import comind_source as source
-import comind_data as downloader
+from comind_loader import source
+from comind_loader import download as downloader
 
 
 class ExactSelectionTests(unittest.TestCase):
@@ -39,15 +39,15 @@ class ExactSelectionTests(unittest.TestCase):
                 "files": [{"path": p, "size": 10, "hash": "x"} for p in paths],
                 "total_size_bytes": 10 * len(paths)}
 
-    def test_exactly_six_payload_files_and_three_common_annotations(self):
+    def test_exactly_required_payload_files_plus_optional_calibration_and_three_common_annotations(self):
         recording = self.manifest(self.wanted + self.extra, self.rid)
         common = self.manifest(downloader.ANNOTATIONS + ["unrelated.json"], "annotations")
         def fetch(base_url, rid, timeout, **kwargs):
             return copy.deepcopy(common if rid == "annotations" else recording)
         with mock.patch.object(source, "fetch_manifest", side_effect=fetch):
             plan = downloader.make_plan([self.rid])
-        self.assertEqual([e["path"] for e in plan[1]["files"]], self.wanted)
-        self.assertEqual(len(plan[1]["files"]), 6)
+        self.assertEqual([e["path"] for e in plan[1]["files"]], self.wanted + downloader.OPTIONAL_GROUPS["leader_calibration"])
+        self.assertEqual(len(plan[1]["files"]), 7)
         self.assertEqual([e["path"] for e in plan[0]["files"]], downloader.ANNOTATIONS)
 
     def test_batch_reports_bad_manifest_and_keeps_next_recording(self):
@@ -61,6 +61,12 @@ class ExactSelectionTests(unittest.TestCase):
         self.assertEqual([m["url_id"] for m in plan], ["annotations", other])
         self.assertEqual(failed[self.rid]["stage"], "manifest")
         self.assertEqual(failed[self.rid]["error"], "source unreachable")
+
+    def test_missing_optional_calibration_does_not_count_as_required_missing(self):
+        with mock.patch.object(source, "fetch_manifest", return_value=self.manifest(self.wanted, self.rid)):
+            manifest = downloader.recording_manifest(self.rid, allow_missing=False)
+        self.assertEqual(manifest["missing_modalities"], [])
+        self.assertEqual(manifest["missing_optional_modalities"], ["leader_calibration"])
 
     def test_gapfill_does_not_satisfy_missing_trimmed_hands(self):
         hands = downloader.GROUPS["leader_hands"][0]
@@ -79,6 +85,7 @@ class ExactSelectionTests(unittest.TestCase):
             plan = downloader.make_plan([self.rid], allow_missing=True)
         self.assertIn("transcripts", plan[1]["missing_modalities"])
         self.assertIn(missing_path, plan[1]["missing_files"])
+        self.assertEqual(plan[1]["missing_optional_modalities"], ["leader_calibration"])
 
 
 class GroupedLayoutTests(unittest.TestCase):

@@ -1,17 +1,16 @@
-"""Export chronological graph/speech inputs and load independently supplied belief labels."""
+"""Export chronological multimodal model inputs and separate benchmark targets."""
 
-import argparse
 import gzip
 import hashlib
 import json
 import math
 from pathlib import Path
 
-import comind_source as source
-from comind_data import write_json_atomic
-from time_contract import clock_id, graph_time_us, microseconds
-from sensor_sync import SensorAligner
-from annotation_timing import AnnotationTimeline
+from . import source
+from .download import write_json_atomic
+from .clock import clock_id, graph_time_us, microseconds
+from .sensors import SensorAligner
+from .annotation_timing import AnnotationTimeline
 
 
 def transcript_status(recording):
@@ -92,7 +91,7 @@ def export_recording(recording, context_seconds=10, step_stride=1):
     folder = input_folder(recording, step_stride)
     if not math.isfinite(context_seconds) or context_seconds < 0:
         raise ValueError("context_seconds must be finite and nonnegative")
-    streams = {}
+    streams, graph_hashes, graph_identities = {}, {}, {}
     leader_video = {}
     for view in ("leader", "helper"):
         path = recording / "graphs" / view / "graphs.jsonl.gz"
@@ -100,6 +99,8 @@ def export_recording(recording, context_seconds=10, step_stride=1):
         if not progress["complete"] or source.file_digest(path) != progress["sha256"]:
             raise ValueError(f"Complete, verified graphs required before export: {view}")
         streams[view] = path
+        graph_hashes[view] = progress["sha256"]
+        graph_identities[view] = progress.get("identity")
         if view == "leader" and progress.get("source_frame_count") and progress.get("source_fps"):
             leader_video = {"frame_count": progress["source_frame_count"], "fps": progress["source_fps"]}
     folder.mkdir(parents=True, exist_ok=True)
@@ -138,7 +139,10 @@ def export_recording(recording, context_seconds=10, step_stride=1):
             human_us = graph_time_us(human, recording.name)
             robot_us = graph_time_us(robot, recording.name)
             graph_pts_verified = graph_pts_verified and human.get("pts_verified", False) and robot.get("pts_verified", False)
-            source_delta = abs(human.get("source_pts_us", human_us) - robot.get("source_pts_us", robot_us))
+            human_pts, robot_pts = human.get("source_pts_us", human_us), robot.get("source_pts_us", robot_us)
+            if any(type(pts) is not int or pts < 0 or pts > robot_us + 1000 for pts in (human_pts, robot_pts)):
+                raise ValueError("Invalid source PTS on paired graph grid")
+            source_delta = abs(human_pts - robot_pts)
             if human_us != robot_us or source_delta > 1000 or robot_us <= previous_us:
                 raise ValueError("Paired graph timestamps are invalid")
             if previous_us >= 0:
@@ -210,6 +214,8 @@ def export_recording(recording, context_seconds=10, step_stride=1):
     sync["sensor_clock_mapping"] = {"path": "sensor-clock.json", "verified": sensor_report["clock_mapping_verified"]}
     sync["sensor_clock_mapping_verified"] = sensor_report["clock_mapping_verified"]
     sync["all_sensor_sources_present"] = sensor_report["all_sensor_sources_present"]
+    sync["spatial_projection_verified"] = False
+    sync["optional_calibration"] = sensor_report["calibration"]
     sync["sensor_source_availability"] = {name: stats["present"] for name, stats in sensor_report["modalities"].items()}
     sync["alignment_scope"] = "Timestamp mapping; published synced MP4/transcript plus verified MPS device-clock anchors"
     sync["physical_audio_video_alignment_verified"] = False
@@ -239,17 +245,14 @@ def export_recording(recording, context_seconds=10, step_stride=1):
         "unemitted_events": [{"event_id": e["event_id"], "available_us": e["available_us"],
                               "reason": "segment_ends_after_last_retained_graph"} for e in events[next_event:]]}
     write_json_atomic(folder / "speech_alignment.json", speech_audit)
-    labels = recording / "labels" / "belief_labels.jsonl"
-    label_count = 0
-    if labels.exists():
-        with labels.open() as handle:
-            label_count = sum(bool(line.strip()) for line in handle)
     manifest = {"recording_id": recording.name, "steps": count, "speech_events": len(events),
                 "context_seconds": context_seconds,
                 "sensor_alignment": aligned,
                 "timed_model_inputs_aligned": aligned,
                 "all_modalities_aligned": sync["all_modalities_aligned"],
                 "benchmark_annotation_timing": annotation_report,
+                "timed_events_sha256": source.file_digest(recording / "annotations" / "timed_events.json")
+                if (recording / "annotations" / "timed_events.json").is_file() else None,
                 "benchmark_labels_path": "benchmark_labels.jsonl.gz",
                 "benchmark_labels_sha256": source.file_digest(folder / "benchmark_labels.jsonl.gz"),
                 "sensor_clock_mapping_verified": sensor_report["clock_mapping_verified"],
@@ -262,10 +265,12 @@ def export_recording(recording, context_seconds=10, step_stride=1):
                 "base_graph_steps": source_count, "step_stride": step_stride,
                 "base_period_us": base_period_us,
                 "step_period_us": None if base_period_us is None else base_period_us * step_stride,
-                "source_graph_sha256": {view: source.file_digest(path) for view, path in streams.items()},
+                "source_graph_sha256": graph_hashes,
+                "source_graph_identity": graph_identities,
+                "optional_calibration": sensor_report["calibration"],
+                "spatial_projection_verified": False,
                 "task_progress_alignment": "not_implemented; source annotation event IDs preserved separately",
                 "cross_view_entity_matching": "unresolved",
-                "labels_path": "../labels/belief_labels.jsonl", "label_count": label_count,
                 "steps_sha256": source.file_digest(folder / "steps.jsonl.gz"),
                 "speech_events_sha256": source.file_digest(folder / "speech_events.json"),
                 "speech_words_sha256": source.file_digest(folder / "speech_words.json"),
@@ -276,62 +281,7 @@ def export_recording(recording, context_seconds=10, step_stride=1):
                 "speech_events_unemitted": len(events) - next_event,
                 "speech_policy": "Emit completed segment once; context lookup does not create new evidence",
                 "word_stream_policy": "Completed words available incrementally; choose words or segments as input, avoid double counting",
-                "belief_memory_policy": "Maintained by the future encoder; no automatic time decay in data",
                 "warning": "Observed human-view graph is not a human-belief label. "
                            "Audio streams may capture the same utterance; sources are not independent evidence."}
     write_json_atomic(folder / "manifest.json", manifest)
     return manifest
-
-
-def iter_training_steps(recording, require_sensor_alignment=True, step_stride=1):
-    """Yield every time step for recurrent state updates, with zero or more labeled queries."""
-    recording = Path(recording)
-    inputs = input_folder(recording, step_stride) / "steps.jsonl.gz"
-    manifest = json.loads((inputs.parent / "manifest.json").read_text())
-    path = recording / "labels" / "belief_labels.jsonl"
-    if not path.exists():
-        raise ValueError(f"Supply verified belief labels at {path} before supervised training")
-    labels = {}
-    for line in path.read_text().splitlines():
-        if not line.strip():
-            continue
-        label = json.loads(line)
-        candidates, allowed = label["candidate_location_ids"], label["allowed_location_ids"]
-        timestamp = float(label["time_s"])
-        if not math.isfinite(timestamp) or timestamp < 0:
-            raise ValueError("Belief label time must be finite and nonnegative")
-        if not candidates or len(set(candidates)) != len(candidates) or not allowed or not set(allowed) <= set(candidates):
-            raise ValueError("Belief labels require candidate locations and a nonempty allowed subset")
-        if not label.get("person_id") or not label.get("object_id") or not label.get("label_source"):
-            raise ValueError("Belief labels require person_id, object_id and independent label_source")
-        labels.setdefault(round(timestamp * 1e6), []).append(label)
-    if not labels:
-        raise ValueError("No supervised belief labels supplied")
-    if require_sensor_alignment and not manifest.get("timed_model_inputs_aligned", manifest.get("all_modalities_aligned", False)):
-        raise ValueError("Multimodal clock alignment is unresolved or required sources/verified PTS are missing. "
-                         "For an explicitly graph/speech-only "
-                         "experiment use require_sensor_alignment=False")
-    if source.file_digest(inputs) != manifest["steps_sha256"]:
-        raise ValueError("Training input hash changed")
-    with gzip.open(inputs, "rt") as handle:
-        times = {round(json.loads(line)["time_s"] * 1e6) for line in handle}
-    if set(labels) - times:
-        raise ValueError("Some label timestamps do not match the exported graph grid")
-    with gzip.open(inputs, "rt") as handle:
-        for line in handle:
-            row = json.loads(line)
-            timestamp = round(row["time_s"] * 1e6)
-            yield row, labels.get(timestamp, [])
-
-
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("recording", help="Path to one recording directory")
-    parser.add_argument("--step-stride", type=int, default=1,
-                        help="Keep every Nth base graph; aggregate intervening speech events without loss")
-    args = parser.parse_args()
-    print(json.dumps(export_recording(args.recording, step_stride=args.step_stride), indent=2))
-
-
-if __name__ == "__main__":
-    main()

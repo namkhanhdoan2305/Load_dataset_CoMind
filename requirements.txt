@@ -1,6 +1,9 @@
-# REACT++ YOLO12m ONNX; no SAM2, Grounding DINO or RelateAnything installation.
-# ORT >=1.27 defaults to CUDA 13; this pin uses CUDA 12 + cuDNN 9.
-onnxruntime-gpu[cuda,cudnn]==1.26.0
-opencv-python-headless>=4.10,<5
+# Use the CUDA-enabled torch/torchvision already installed by Kaggle or Colab.
+torch>=2.2
+torchvision>=0.17
+ultralytics==8.3.159
+# YOLOE MobileCLIP text tokenizer; text prompts are encoded once.
+clip @ git+https://github.com/ultralytics/CLIP.git@7ffa84b3bfa40c42ecc1c77147a855e69cb2dd40
 numpy>=1.26,<3
-huggingface-hub>=0.34,<3
+scipy>=1.10,<2
+opencv-python>=4.10,<5

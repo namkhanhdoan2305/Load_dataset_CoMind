@@ -1,91 +1,134 @@
-# Load_dataset_CoMind
+# Load dataset CoMind — YOLOE
 
-Pipeline hiện hành: **tải từng recording → REACT++ YOLO12m ONNX + tracker bbox → ghép graph/gaze/hand/lời nói → lưu Google Drive**. Mặc định chạy một recording, graph 5 FPS/view. Video chỉ lưu tạm trên Colab; giữ để review bằng `--keep-videos`.
+Independent data-preparation repository for HRC_NCKH. This repository **does not
+contain EGU, BDI, cross-view identity matching, or T1–T3 training**. It creates
+new, time-aligned observations from the original CoMind recordings. Old SGG
+outputs are not reused.
 
-[Hướng dẫn Colab](SGG_COLAB_GUIDE.md) · [Review sáu nhóm dữ liệu](DATA_REVIEW.md) · [Quy ước clock gaze/hand](SENSOR_SYNC.md)
+## Start here: Kaggle
 
-## Chạy thử trên Colab T4
+1. Open [the Kaggle notebook](notebooks/CoMind_YOLOE_Kaggle.ipynb) in Kaggle.
+2. Enable a GPU and Internet. Keep `MODE = "pilot"` for the first run.
+3. Run all cells. Download the pilot report and inspect exact-frame and causal
+   candidate recall plus overlays before extracting every session.
 
-Nếu đã clone repo, dừng cell chạy cũ rồi cập nhật:
+Alternatively, use a terminal with CUDA-enabled PyTorch and torchvision:
 
-```python
-%cd /content/Load_dataset_CoMind
-!git pull --ff-only
+```bash
+git clone https://github.com/namkhanhdoan2305/Load_dataset_CoMind.git
+cd Load_dataset_CoMind
+python -m pip install -r requirements.txt
+python -u run.py pilot --sessions 3 --pilot-samples 60 --target /kaggle/working/CoMind_YOLOE --work-dir /tmp/comind-yoloe-work
 ```
 
-Runtime mới thì clone và mount Drive trước:
+The pilot runs only on the official **training** split. It measures the fraction
+of annotated targets covered by at least one detector candidate, ignoring class
+and ranking. It compares exact annotation frames against the latest causal 5 Hz
+frame; T1 reports each view and joint coverage. Missing or invalid observations
+are reported separately. Inspect the images and failure reasons before tuning
+image resolution or thresholds. This is an upper bound on a decoder restricted
+to current proposals, **not** a benchmark score for the full reasoning model.
+No per-example labels are used to prompt YOLOE.
 
-```python
-!git clone https://github.com/namkhanhdoan2305/Load_dataset_CoMind.git /content/Load_dataset_CoMind
-%cd /content/Load_dataset_CoMind
-from google.colab import drive
-drive.mount('/content/drive')
+## Full extraction (after the pilot)
+
+```bash
+python -m pip install -r requirements-hybrid.txt
+python -u run.py extract --split all --target /kaggle/working/CoMind_YOLOE --work-dir /tmp/comind-yoloe-work --max-hours 11.5
 ```
 
-Repo chỉ dùng một file dependencies. Không cài đồng thời hai package ONNX Runtime CPU/GPU:
+* `--split train` (default), `test`, or `all` selects official recording IDs.
+  Omitting `--sessions` extracts the entire selected split. A seeded prefix
+  (e.g. 1 or 3 sessions) can be used before a full run with the same split/seed.
+* `--geometry-only` skips REACT++ (use base requirements only).
+  Hybrid mode adds semantic relation hypotheses from REACT++ matched to YOLOE
+  nodes with unambiguous overlap. It never adds REACT++ detections as nodes.
+* Default: YOLOE-11m, 960 px, confidence 0.12, at most 80 proposals, batch 4,
+  5 Hz synchronized graph observations, GPU FP16. Use `--batch-size 2` if GPU
+  memory is limited; use a fresh output directory when changing extraction
+  settings. No per-object CLIP image encoder or segmentation masks.
+* `--dry-run` inspects the source manifests without downloading videos or
+  instantiating models. `--keep-videos` retains downloaded videos under the
+  work directory; otherwise a video is removed only after its graph is committed.
+* Restart with the same output path, split, seed, model and settings to resume.
+  Keep the output on persistent storage (e.g. Colab Drive, or save Kaggle
+  notebook output and copy it into a writable directory before resuming).
+  A runtime/library version change can invalidate the extraction identity.
+* `--retry-review` re-exports completed sessions with modality review flags.
+  Otherwise verified complete sessions, including review-flagged ones, are skipped.
+* `sgg-status.json` identifies failures, pending sessions and completed sessions
+  that still require modality review. A run with issues is not an all-clear
+  result.
+* For Colab, mount Drive and use
+  `--target /content/drive/MyDrive/CoMind_YOLOE --work-dir /tmp/comind-yoloe-work`.
+  Videos are downloaded to temporary disk; only graph outputs and metadata need
+  persistent storage. Check disk quota before extracting the whole dataset.
 
-```python
-!python -m pip uninstall -y onnxruntime onnxruntime-gpu
-!python -m pip install -r requirements.txt
+## Output contract
+
+```text
+CoMind_YOLOE/
+  annotations/                  # Original benchmark annotations
+  train.txt / test.txt
+  vocabulary.json               # Fixed train-derived class vocabulary + context
+  pilot-vocabulary.json         # Exact pilot-only vocabulary
+  pilot/                        # summary.json, examples.csv, overlays
+  sgg-settings.json
+  yoloe-model-info.json
+  sgg-status.json
+  metadata/<recording_id>/       # Verified source manifest
+  recordings/<recording_id>/
+    graphs/{leader,helper}/
+      graphs.jsonl.gz
+      progress.json
+      features/
+        chunk-000000.npy
+        class-scores-000000.npy
+    belief_inputs/
+      steps.jsonl.gz
+      manifest.json
+      benchmark_labels.jsonl.gz
+      speech_events.json
+      speech_words.json
+      sensor_alignment.json
+      speech_alignment.json
+    ...                         # Raw gaze, hand and transcripts, optional calibration
 ```
 
-```python
-!python -u sgg_pipeline.py --sessions 1 --keep-videos
+Each graph contains native-image xyxy boxes, confidence, class, view-local
+track ID, relation edges, source frame/time and references to feature rows.
+The frozen YOLOE head's multiscale neck maps yield RoIAlign + mean pooled,
+L2-normalized visual embeddings in the same forward pass. Embeddings and
+class-score vectors are stored in compact FP16 NumPy shards. Class scores are
+independent detector sigmoid scores, not calibrated probabilities. Geometry
+edges represent measured 2D relations, not inferred physical containment.
+
+Read embeddings with `comind_loader.graphs.read_features(recording, graph)`
+and class scores with `read_class_scores(recording, graph)`; rows follow the
+node order. No cross-view ID equality is assumed.
+
+Raw gaze/hand samples and transcript events are aligned to verified graph
+timestamps where the source clocks permit. Unresolved clocks are marked and
+masked, not guessed. Speech availability is causal and new events are emitted
+once. **Spatial projection/calibration of gaze or hand to object boxes is not
+verified here**; downstream EGU must implement and validate that node-level
+mapping. Annotations are separate supervision, not runtime graph input.
+
+## Code
+
+| File | Responsibility |
+| --- | --- |
+| `run.py`, `comind_loader/pipeline.py` | CLI, configuration, integrity and resume |
+| `source.py`, `download.py` | Original CoMind source, official splits, verified downloads |
+| `clock.py`, `sensors.py`, `annotation_timing.py` | Clock and annotation contracts |
+| `perception.py`, `semantic.py` | Frozen YOLOE, same-forward object features, optional REACT++ |
+| `graphs.py` | Causal tracking, graph edges, resumable feature shards |
+| `sequence.py` | Paired, time-aligned observations and separate labels |
+| `pilot.py` | Candidate recall, coordinate/time audit and overlays |
+
+```bash
+python -m unittest discover -s tests
 ```
 
-Kết quả: `/content/drive/MyDrive/CoMind_REACTpp/recordings/<ID>/`. Video tạm: `/content/comind-sgg-work/<ID>/mp4s/`. Video đã tải đủ được kiểm tra hash rồi tái sử dụng. Khi bỏ `--keep-videos`, chỉ video tạm được xóa sau khi cả hai view và export hoàn tất; video có sẵn trên Drive vẫn giữ nguyên.
-
-Recording đầu seed 42 là `8ee6c694-38be-4a90-ad5a-75ef4449e972`, mỗi view dài 28 phút 23,6 giây. Thời gian chạy T4 cần đo từ log thực tế.
-
-## Kiểm tra và mở rộng
-
-Chỉ đọc manifest, in đúng danh sách file và dung lượng, không tải payload/model:
-
-```python
-!python sgg_pipeline.py --sessions 1 --dry-run
-```
-
-Sau khi hai view complete, kiểm tra output. Nếu graph được tạo trước bản ghép sensor/word/annotation mới, chạy `sensor_sync.py` trước; các lượt mới tự ghép khi hoàn tất recording:
-
-```python
-!python sensor_sync.py /content/drive/MyDrive/CoMind_REACTpp/recordings/RECORDING_ID
-!python review_recording.py /content/drive/MyDrive/CoMind_REACTpp/recordings/RECORDING_ID
-```
-
-Mở rộng cùng seed và target, tiếp tục các recording đã commit:
-
-```python
-!python -u sgg_pipeline.py --sessions 30
-```
-
-`--sessions 50` giữ 30 phiên đầu khi seed không đổi. `--sessions 55` chạy hết official train. Ngân sách mặc định 5 giờ tính từ lúc bắt đầu đọc manifest và được kiểm tra giữa file/chunk. Chạy lại cùng seed và đích lưu để dùng checkpoint graph đã có.
-
-`sgg-status.json` ghi thứ tự phiên, `completed` (đã xuất graph và step), `failed` (lỗi theo phiên và theo bước), `pending` (chưa hoàn tất lần này, gồm phiên dở khi hết giờ) và `needs_review` (đã xuất nhưng còn thiếu dữ liệu hoặc đồng bộ). Nếu mốc MP4/VRS chưa xác minh được, phiên vẫn xuất graph và lời nói, giữ CSV gốc nếu có và để gaze/hand ở `null` trong step. Hai cờ đồng bộ phản ánh phần này trong `sync-status.json`. Lỗi riêng của một recording được báo rõ và lô tiếp tục; lần chạy sau thử lại phiên đó. `complete_with_issues` nghĩa là đã đi hết danh sách nhưng vẫn có phiên cần xử lý tiếp. Mỗi graph chỉ được đánh dấu hoàn tất sau khi đủ mọi mốc lấy mẫu; nếu một chunk thiếu mốc, checkpoint của chunk trước vẫn dùng để chạy tiếp.
-
-Trên Kaggle dùng `--target /kaggle/working/CoMind_REACTpp --work-dir /tmp/comind-sgg-work` và chừa thời gian lưu Output, ví dụ `--max-hours 11.5`. Để tiếp tục ở một version mới, gắn Output đã lưu qua Add Input và chép nguyên cây `CoMind_REACTpp` vào `/kaggle/working/` trước khi gọi pipeline.
-
-## Mã nguồn đang dùng
-
-| File | Vai trò |
-|---|---|
-| `sgg_pipeline.py` | Lệnh chạy chính, tải từng recording, resume và lưu Drive |
-| `reactpp_models.py` | Checkpoint ONNX được khóa và tracker bbox |
-| `comind_source.py` | Manifest, official split, HTTP resume và hash |
-| `comind_data.py` | Chọn đúng file, chọn phiên, kiểm tra tải, tách annotation |
-| `time_contract.py` | Clock ID, giây và microsecond |
-| `sensor_sync.py` | Kiểm chứng origin MP4/VRS và ghép gaze/hand |
-| `annotation_timing.py` | Chuẩn hóa timing nhãn benchmark, giữ ngoài input |
-| `belief_data.py` | Xuất input tuần tự, word/segment và loader nhãn belief |
-| `review_recording.py` | Audit file/hash/timestamp sau xử lý, chỉ đọc |
-
-Bản dọn bỏ model DINO/SAM2/RelateAnything cũ, upload HF, lệnh tải hàng loạt raw video và các báo cáo/hướng dẫn hết dùng. Hugging Face chỉ dùng để tải checkpoint REACT++ công khai.
-
-## Dữ liệu và giới hạn
-
-Sáu nhóm gồm leader, helper, leader gaze, leader hand, hai transcript và ba annotation chung. Chọn đường dẫn chính xác, không lấy merged video, gapfill, phụ đề ASS, GoPro, scan/SLAM hoặc nguyên VRS. Đồng bộ dùng metadata MP4/VRS có kiểm chứng và hash nguồn; mẫu thiếu/invalid có mask riêng. Xem [DATA_REVIEW.md](DATA_REVIEW.md) về word stream, tail cuối phiên và các cờ đồng bộ.
-
-Những phần chưa sinh tự động: task-progress/nhãn belief, matching cùng vật giữa hai view và phép biến đổi gaze/hand sang world coordinates. Độ chính xác SGG và đồng bộ audio/video vật lý cần đánh giá riêng.
-
-Nguồn CoMind: CVG Group, ETH Zurich và cộng sự, [trang dataset](https://comind.ethz.ch/), [paper](https://arxiv.org/abs/2607.06691), CC BY 4.0. Các hàm nguồn và official split được giữ từ downloader CoMind version 20260626-01.
-
-Kiểm thử: `python -m unittest discover -s tests -v`. Các test ảnh cần dependencies NumPy/OpenCV; test CPU sử dụng checkpoint thật đã được chạy riêng, chưa có benchmark GPU T4 của assistant.
+Only the repo source and tests are versioned. Model checkpoints, video data,
+features, annotations and experimental outputs belong outside Git.

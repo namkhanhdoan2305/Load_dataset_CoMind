@@ -6,9 +6,9 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from annotation_timing import AnnotationTimeline, KINDS
-from belief_data import export_recording
-import test_sensor_sync
+from comind_loader.annotation_timing import AnnotationTimeline, KINDS
+from comind_loader.sequence import export_recording
+import test_loader_sensors
 
 
 class AnnotationTests(unittest.TestCase):
@@ -46,11 +46,18 @@ class AnnotationTests(unittest.TestCase):
         self.put({"a": {"start_time": 0, "end_time": 0.2, "start_frame": 30}, "withheld": None})
         report = AnnotationTimeline(self.recording, 30, 1000000).report()
         self.assertFalse(report["temporal_mapping_complete"])
-        self.assertEqual(report["untimed_source_entries"], 1)
+        self.assertEqual(report["untimed_source_entries"], 0)
+        self.assertEqual(report["withheld_or_null_entries"], 1)
         self.assertEqual(report["issues"][0]["reason"], "start_frame_time_mismatch")
 
+    def test_null_placeholder_does_not_make_available_times_unaligned(self):
+        self.put({"event": {"start_time": 0.1, "end_time": 0.2}, "placeholder": None})
+        report = AnnotationTimeline(self.recording, 30, 1000000).report()
+        self.assertTrue(report["temporal_mapping_complete"])
+        self.assertEqual(report["withheld_or_null_entries"], 1)
+
     def test_benchmark_targets_remain_separate_from_encoder_inputs(self):
-        fixture = test_sensor_sync.ExportIntegrationTests()
+        fixture = test_loader_sensors.ExportIntegrationTests()
         fixture.setUp()
         self.addCleanup(fixture.doCleanups)
         folder = fixture.recording / "annotations"

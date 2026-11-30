@@ -6,3 +6,14 @@ __pycache__/
 dataset/
 .huggingface/
 .cache/
+data/
+CoMind_YOLOE/
+*.pt
+*.onnx
+*.ts
+*.npy
+*.mp4
+*.jsonl.gz
+runs/
+.venv/
+.ipynb_checkpoints/

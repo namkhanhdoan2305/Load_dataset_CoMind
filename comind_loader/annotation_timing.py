@@ -3,9 +3,9 @@
 import json
 from pathlib import Path
 
-import comind_source as source
-from comind_data import write_json_atomic
-from time_contract import clock_id, microseconds
+from . import source
+from .download import write_json_atomic
+from .clock import clock_id, microseconds
 
 
 KINDS = {"joint_attention": "joint_attention.json", "interaction_anticipation": "interaction_anticipation.json",
@@ -16,6 +16,7 @@ class AnnotationTimeline:
     def __init__(self, recording, source_fps=None, video_duration_us=None):
         self.recording = Path(recording)
         self.events, self.untimed, self.missing, self.issues, self.hashes = [], [], [], [], {}
+        self.withheld = []
         self.previous_us, self.start_cursor, self.end_cursor = -1, 0, 0
         self.active = set()
         for kind, filename in KINDS.items():
@@ -32,9 +33,9 @@ class AnnotationTimeline:
             for event_id, label in payload.get("data", {}).items():
                 identity = f"{kind}:{event_id}"
                 if label is None:
-                    self.untimed.append({"event_id": identity, "reason": "source_label_withheld_or_null"})
+                    self.withheld.append({"event_id": identity, "reason": "source_label_withheld_or_null"})
                     continue
-                if not isinstance(label, dict) or "start_time" not in label or "end_time" not in label:
+                if not isinstance(label, dict) or label.get("start_time") is None or label.get("end_time") is None:
                     self.untimed.append({"event_id": identity, "reason": "missing_explicit_source_times"})
                     continue
                 start, end = microseconds(label["start_time"]), microseconds(label["end_time"])
@@ -85,12 +86,14 @@ class AnnotationTimeline:
         write_json_atomic(self.recording / "annotations/timed_events.json", {
             "recording_id": self.recording.name, "clock_id": clock_id(self.recording.name),
             "events": self.events, "untimed_source_entries": self.untimed,
+            "withheld_or_null_entries": self.withheld,
             "source_sha256": self.hashes,
             "usage": "Benchmark targets, not task progress or human-belief labels"})
 
     def report(self):
         return {"temporal_mapping_complete": not (self.missing or self.untimed or self.issues) and bool(self.hashes),
                 "timed_events": len(self.events), "untimed_source_entries": len(self.untimed),
+                "withheld_or_null_entries": len(self.withheld),
                 "missing_categories": self.missing, "issues": self.issues,
                 "frame_time_crosscheck_available": self.source_fps is not None,
                 "events_starting_after_last_step": len(self.events) - self.start_cursor,

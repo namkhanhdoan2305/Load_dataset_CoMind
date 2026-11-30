@@ -9,11 +9,11 @@ import tempfile
 import unittest
 from unittest import mock
 
-import belief_data
-import comind_source as source
-from sensor_sync import (PROFILE, RECORD, RangeReader, SensorAligner, PastSampler,
+from comind_loader import sequence
+from comind_loader import source
+from comind_loader.sensors import (PROFILE, RECORD, RangeReader, SensorAligner, PastSampler,
                          gaze_values, hand_values, parse_moov, prepare_clock, verify_anchors, vrs_rgb_bounds)
-from time_contract import clock_id
+from comind_loader.clock import clock_id
 
 
 ORIGIN = 1000000000000
@@ -112,8 +112,8 @@ class MetadataTests(unittest.TestCase):
         response = mock.MagicMock()
         response.__enter__.return_value = response
         response.status = 200
-        with mock.patch("sensor_sync.urllib.request.urlopen", return_value=response), \
-                mock.patch("sensor_sync.retry", side_effect=lambda operation: operation()):
+        with mock.patch("comind_loader.sensors.urllib.request.urlopen", return_value=response), \
+                mock.patch("comind_loader.sensors.retry", side_effect=lambda operation: operation()):
             with self.assertRaisesRegex(ValueError, "exact metadata Range"):
                 RangeReader("https://example.invalid/file", 1000).read(0, 80)
         response.read.assert_not_called()
@@ -201,12 +201,12 @@ class ExportIntegrationTests(unittest.TestCase):
         (self.recording / "sensor-clock.json").write_text(json.dumps(self.mapping))
 
     def rows(self, stride=1):
-        folder = belief_data.input_folder(self.recording, stride)
+        folder = sequence.input_folder(self.recording, stride)
         with gzip.open(folder / "steps.jsonl.gz", "rt") as handle:
             return [json.loads(line) for line in handle]
 
     def test_export_attaches_cues_with_same_step_time_and_raw_clock_provenance(self):
-        manifest = belief_data.export_recording(self.recording)
+        manifest = sequence.export_recording(self.recording)
         rows = self.rows()
         self.assertTrue(manifest["timed_model_inputs_aligned"])
         self.assertFalse(manifest["all_modalities_aligned"])  # Fixture has no benchmark annotation files.
@@ -219,16 +219,16 @@ class ExportIntegrationTests(unittest.TestCase):
         self.assertIsNone(rows[2]["hand_features"]["hands"]["left"]["landmarks_device_m"])
 
     def test_changing_stride_does_not_change_sensor_at_shared_times(self):
-        belief_data.export_recording(self.recording)
+        sequence.export_recording(self.recording)
         base = self.rows()
-        belief_data.export_recording(self.recording, step_stride=2)
+        sequence.export_recording(self.recording, step_stride=2)
         coarse = self.rows(2)
         self.assertEqual(base[2]["gaze_features"], coarse[1]["gaze_features"])
         self.assertEqual(base[2]["hand_features"], coarse[1]["hand_features"])
 
     def test_missing_source_keeps_null_and_alignment_incomplete(self):
         self.hand_path.unlink()
-        manifest = belief_data.export_recording(self.recording)
+        manifest = sequence.export_recording(self.recording)
         self.assertFalse(manifest["all_modalities_aligned"])
         self.assertTrue(all(row["hand_features"] is None for row in self.rows()))
 
@@ -247,45 +247,53 @@ class ExportIntegrationTests(unittest.TestCase):
             raw["files"].append({"path": f"transcripts/{role}_trimmed_sync_transcript.json",
                                  "size": 100, "hash": digest})
         man = {"raw": json.dumps(raw), "hash_algorithm": "sha256"}
-        with mock.patch("sensor_sync.read_mp4_clock", return_value=info), \
-                mock.patch("sensor_sync.vrs_rgb_bounds", return_value=(ORIGIN, ORIGIN + 19_622_731_713)):
+        with mock.patch("comind_loader.sensors.read_mp4_clock", return_value=info), \
+                mock.patch("comind_loader.sensors.vrs_rgb_bounds", return_value=(ORIGIN, ORIGIN + 19_622_731_713)):
             with self.assertRaisesRegex(ValueError, "anchors disagree"):
                 prepare_clock(self.recording, man)
             result = prepare_clock(self.recording, man, allow_unresolved=True)
         self.assertEqual(result["status"], "unresolved")
         self.assertIn("anchors disagree", result["error"])
-        manifest = belief_data.export_recording(self.recording)
+        manifest = sequence.export_recording(self.recording)
         self.assertFalse(manifest["timed_model_inputs_aligned"])
         self.assertFalse(manifest["all_modalities_aligned"])
         self.assertTrue(manifest["all_sensor_sources_present"])
         self.assertTrue(self.gaze_path.is_file() and self.hand_path.is_file())
         self.assertEqual(manifest["steps"], 4)
         self.assertTrue(all(row["gaze_features"] is None and row["hand_features"] is None for row in self.rows()))
-        speech = json.loads((belief_data.input_folder(self.recording) / "speech_alignment.json").read_text())
+        speech = json.loads((sequence.input_folder(self.recording) / "speech_alignment.json").read_text())
         self.assertTrue(speech["source_hashes_verified"] and speech["all_speech_times_within_video"])
+
+    def test_optional_calibration_is_audited_but_not_used_for_spatial_projection(self):
+        calibration = self.recording / "leader_calibration/online_calibration.jsonl"
+        calibration.parent.mkdir()
+        calibration.write_text('{"synthetic": true}\n')
+        self.mapping["source_calibration_sha256"] = source.file_digest(calibration)
+        (self.recording / "sensor-clock.json").write_text(json.dumps(self.mapping))
+        sequence.export_recording(self.recording)
+        report = json.loads((sequence.input_folder(self.recording) / "sensor_alignment.json").read_text())
+        self.assertTrue(report["calibration"]["source_hash_verified"])
+        self.assertFalse(report["calibration"]["spatial_projection_verified"])
+        self.assertIsNotNone(self.rows()[1]["gaze_features"])
+
+    def test_sensor_join_never_uses_a_pts_later_than_the_step(self):
+        with SensorAligner(self.recording) as aligner:
+            gaze, hand = aligner.attach({"source_pts_us": 200100, "time_us": 200000,
+                                         "source_video_sha256": "video-sha"}, 200000)
+        self.assertEqual(gaze["source_timestamp_us"], ORIGIN // 1000 + 100100)
+        self.assertLessEqual(gaze["reference_video_time_us"], 200000)
 
     def test_wrong_video_hash_rejects_sensor_join(self):
         self.mapping["source_hashes"]["mp4"] = "other-video"
         (self.recording / "sensor-clock.json").write_text(json.dumps(self.mapping))
         with self.assertRaisesRegex(ValueError, "source hash differs"):
-            belief_data.export_recording(self.recording)
+            sequence.export_recording(self.recording)
 
     def test_changed_or_wrong_recording_csv_is_rejected(self):
         with self.gaze_path.open("a") as handle:
             handle.write("changed source CSV\n")
         with self.assertRaisesRegex(ValueError, "CSV hash does not match"):
-            belief_data.export_recording(self.recording)
-
-    def test_default_training_loader_accepts_verified_clock_with_independent_labels(self):
-        folder = self.recording / "labels"
-        folder.mkdir()
-        (folder / "belief_labels.jsonl").write_text(json.dumps({
-            "time_s": 0.4, "person_id": "leader", "object_id": "helper:1",
-            "candidate_location_ids": ["A", "B"], "allowed_location_ids": ["B"],
-            "label_source": "synthetic independent fixture"}) + "\n")
-        belief_data.export_recording(self.recording)
-        self.assertEqual(len(list(belief_data.iter_training_steps(self.recording))), 4)
-
+            sequence.export_recording(self.recording)
 
 if __name__ == "__main__":
     unittest.main()
