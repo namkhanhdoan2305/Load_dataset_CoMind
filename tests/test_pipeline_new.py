@@ -57,11 +57,17 @@ class LoaderPipelineTests(unittest.TestCase):
         pilot = pipeline.parse_args(["pilot"])
         self.assertEqual(pilot.sessions, 3)
         self.assertEqual(pilot.pilot_samples, 60)
-        self.assertEqual(pilot.imgsz, 960)
+        self.assertEqual(pilot.weights, "yoloe-11l-seg.pt")
+        self.assertEqual(pilot.imgsz, 1280)
+        self.assertEqual(pilot.confidence, .05)
+        self.assertEqual(pilot.max_objects, 100)
+        self.assertEqual(pilot.batch_size, 2)
         self.assertEqual(pilot.split, "train")
         extract = pipeline.parse_args(["extract", "--sessions", "55"])
         self.assertEqual(extract.sessions, 55)
         self.assertFalse(extract.geometry_only)
+        for field in ("weights", "imgsz", "confidence", "max_objects", "batch_size"):
+            self.assertEqual(getattr(extract, field), getattr(pilot, field))
 
 
 if __name__ == "__main__":

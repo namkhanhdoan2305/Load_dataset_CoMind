@@ -8,6 +8,7 @@ dataset/
 .cache/
 data/
 CoMind_YOLOE/
+CoMind_YOLOE_L/
 *.pt
 *.onnx
 *.ts

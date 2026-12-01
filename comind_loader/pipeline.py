@@ -10,6 +10,7 @@ from pathlib import Path
 import time
 
 from . import download, source
+from .perception import DEFAULT_SETTINGS
 
 CONTEXT_CLASSES = (
     "person", "hand", "table", "countertop", "sink", "cabinet", "drawer",
@@ -325,18 +326,18 @@ def run_extraction(args, target, work, ids, settings, model, deadline):
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("mode", choices=("pilot", "extract"), nargs="?", default="pilot")
-    parser.add_argument("--target", default="/kaggle/working/CoMind_YOLOE" if Path("/kaggle/working").is_dir()
-                        else "data/CoMind_YOLOE")
+    parser.add_argument("--target", default="/kaggle/working/CoMind_YOLOE_L" if Path("/kaggle/working").is_dir()
+                        else "data/CoMind_YOLOE_L")
     parser.add_argument("--work-dir", default="/tmp/comind-yoloe-work")
     parser.add_argument("--split", choices=("train", "test", "all"), default="train")
     parser.add_argument("--sessions", type=int, help="Seeded recording count; pilot defaults to 3, extract to the full split")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--pilot-samples", type=int, default=60, help="Task-balanced annotation events (T1 has two views)")
-    parser.add_argument("--weights", default="yoloe-11m-seg.pt")
-    parser.add_argument("--imgsz", type=int, default=960)
-    parser.add_argument("--confidence", type=float, default=.12)
-    parser.add_argument("--max-objects", type=int, default=80)
-    parser.add_argument("--batch-size", type=int, default=4)
+    parser.add_argument("--weights", default=DEFAULT_SETTINGS["weights"])
+    parser.add_argument("--imgsz", type=int, default=DEFAULT_SETTINGS["input_size"])
+    parser.add_argument("--confidence", type=float, default=DEFAULT_SETTINGS["detection_threshold"])
+    parser.add_argument("--max-objects", type=int, default=DEFAULT_SETTINGS["max_objects"])
+    parser.add_argument("--batch-size", type=int, default=DEFAULT_SETTINGS["batch_size"])
     parser.add_argument("--device", default="0", help="CUDA device index")
     parser.add_argument("--fp32", action="store_true")
     parser.add_argument("--geometry-only", action="store_true", help="Omit REACT++ semantic edges")
@@ -374,7 +375,7 @@ def main(argv=None):
     source.write_split_files(str(target))
     download_annotations(target, args.base_url)
     vocabulary = build_vocabulary(target)
-    from .perception import Perception, DEFAULT_SETTINGS
+    from .perception import Perception
     semantic = args.mode == "extract" and not args.geometry_only
     settings = {**DEFAULT_SETTINGS, "schema_version": 3,
                 "backend": "yoloe_hybrid" if semantic else "yoloe_geometry",

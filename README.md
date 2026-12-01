@@ -8,33 +8,18 @@ outputs are not reused.
 ## Start here: Kaggle
 
 1. Open [the Kaggle notebook](notebooks/CoMind_YOLOE_Kaggle.ipynb) in Kaggle.
-2. Enable a GPU and Internet. Keep `MODE = "pilot"` for the first run.
-3. Run all cells. Download the pilot report and inspect exact-frame and causal
-   candidate recall plus overlays before extracting every session.
+2. Enable a GPU and Internet. The notebook defaults to `MODE = "extract"` and
+   the fixed recall-oriented YOLOE-11-L configuration for both views.
+3. Run all cells. Resume with the same settings and output directory until all
+   required recordings are complete.
 
 Alternatively, use a terminal with CUDA-enabled PyTorch and torchvision:
 
 ```bash
 git clone https://github.com/namkhanhdoan2305/Load_dataset_CoMind.git
 cd Load_dataset_CoMind
-python -m pip install -r requirements.txt
-python -u run.py pilot --sessions 3 --pilot-samples 60 --target /kaggle/working/CoMind_YOLOE --work-dir /tmp/comind-yoloe-work
-```
-
-The pilot runs only on the official **training** split. It measures the fraction
-of annotated targets covered by at least one detector candidate, ignoring class
-and ranking. It compares exact annotation frames against the latest causal 5 Hz
-frame; T1 reports each view and joint coverage. Missing or invalid observations
-are reported separately. Inspect the images and failure reasons before tuning
-image resolution or thresholds. This is an upper bound on a decoder restricted
-to current proposals, **not** a benchmark score for the full reasoning model.
-No per-example labels are used to prompt YOLOE.
-
-## Full extraction (after the pilot)
-
-```bash
 python -m pip install -r requirements-hybrid.txt
-python -u run.py extract --split all --target /kaggle/working/CoMind_YOLOE --work-dir /tmp/comind-yoloe-work --max-hours 11.5
+python -u run.py extract --split all --target /kaggle/working/CoMind_YOLOE_L --work-dir /tmp/comind-yoloe-work --max-hours 11.5
 ```
 
 * `--split train` (default), `test`, or `all` selects official recording IDs.
@@ -43,10 +28,10 @@ python -u run.py extract --split all --target /kaggle/working/CoMind_YOLOE --wor
 * `--geometry-only` skips REACT++ (use base requirements only).
   Hybrid mode adds semantic relation hypotheses from REACT++ matched to YOLOE
   nodes with unambiguous overlap. It never adds REACT++ detections as nodes.
-* Default: YOLOE-11m, 960 px, confidence 0.12, at most 80 proposals, batch 4,
-  5 Hz synchronized graph observations, GPU FP16. Use `--batch-size 2` if GPU
-  memory is limited; use a fresh output directory when changing extraction
-  settings. No per-object CLIP image encoder or segmentation masks.
+* Default: YOLOE-11-L, 1280 px, confidence 0.05, at most 100 proposals,
+  class-agnostic NMS IoU 0.70, batch 2, 5 Hz observations, GPU FP16.
+  Use `--batch-size 1` if GPU memory is limited; use a fresh output directory
+  when changing extraction settings. No per-object CLIP image encoder or segmentation masks.
 * `--dry-run` inspects the source manifests without downloading videos or
   instantiating models. `--keep-videos` retains downloaded videos under the
   work directory; otherwise a video is removed only after its graph is committed.
@@ -60,14 +45,21 @@ python -u run.py extract --split all --target /kaggle/working/CoMind_YOLOE --wor
   that still require modality review. A run with issues is not an all-clear
   result.
 * For Colab, mount Drive and use
-  `--target /content/drive/MyDrive/CoMind_YOLOE --work-dir /tmp/comind-yoloe-work`.
+  `--target /content/drive/MyDrive/CoMind_YOLOE_L --work-dir /tmp/comind-yoloe-work`.
   Videos are downloaded to temporary disk; only graph outputs and metadata need
   persistent storage. Check disk quota before extracting the whole dataset.
+
+## Optional diagnostic
+
+Set `MODE = "pilot"` in the notebook, or run `run.py pilot --sessions 3`
+with the same detector defaults. This checks candidate coverage and
+annotation alignment on training recordings only. It is not an EGU benchmark
+or a mandatory detector comparison; the extraction configuration stays fixed.
 
 ## Output contract
 
 ```text
-CoMind_YOLOE/
+CoMind_YOLOE_L/
   annotations/                  # Original benchmark annotations
   train.txt / test.txt
   vocabulary.json               # Fixed train-derived class vocabulary + context

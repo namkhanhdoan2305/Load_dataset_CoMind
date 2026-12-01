@@ -22,17 +22,20 @@ from pathlib import Path
 ULTRALYTICS_VERSION = "8.3.159"
 # Official Ultralytics assets v8.3.0, checked against the downloaded checkpoint
 # and text encoder during the local CPU smoke test.
-OFFICIAL_WEIGHTS_SHA256 = "785199b7cc75a5f4041dec15782a4b8a4105e5a34d7ffb287a0a10781724c5bd"
+OFFICIAL_WEIGHTS_SHA256 = {
+    "yoloe-11m-seg.pt": "785199b7cc75a5f4041dec15782a4b8a4105e5a34d7ffb287a0a10781724c5bd",
+    "yoloe-11l-seg.pt": "a993fb0fc7c8830939ae14e6434a925dd1179428158c2761482eb8a8d8a3699f",
+}
 TEXT_ENCODER_ASSET = "mobileclip_blt.ts"
 TEXT_ENCODER_SHA256 = "a67804d1b0f07b8b9a20c1761ec0847f34660f5fa338ec70e8f3fce68ed95e54"
 
 
 DEFAULT_SETTINGS = {
-    "weights": "yoloe-11m-seg.pt",
-    "input_size": 960,
-    "detection_threshold": 0.12,
-    "max_objects": 80,
-    "batch_size": 4,
+    "weights": "yoloe-11l-seg.pt",
+    "input_size": 1280,
+    "detection_threshold": 0.05,
+    "max_objects": 100,
+    "batch_size": 2,
     "device": "0",
     "half": True,
     "semantic": True,
@@ -205,7 +208,7 @@ class Perception:
         weight_sha = sha256_file(weight_file)
         expected_sha = self.settings.get(
             "weights_sha256",
-            OFFICIAL_WEIGHTS_SHA256 if self.settings["weights"] == DEFAULT_SETTINGS["weights"] else None,
+            OFFICIAL_WEIGHTS_SHA256.get(str(self.settings["weights"])),
         )
         if expected_sha is not None and weight_sha != expected_sha:
             raise ValueError("YOLOE checkpoint SHA256 differs from the expected weights hash")
