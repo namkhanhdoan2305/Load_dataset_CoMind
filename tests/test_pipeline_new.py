@@ -59,14 +59,19 @@ class LoaderPipelineTests(unittest.TestCase):
         self.assertEqual(pilot.pilot_samples, 60)
         self.assertEqual(pilot.weights, "yoloe-11l-seg.pt")
         self.assertEqual(pilot.imgsz, 1280)
-        self.assertEqual(pilot.confidence, .05)
-        self.assertEqual(pilot.max_objects, 100)
+        self.assertEqual(pilot.confidence, .10)
+        self.assertEqual(pilot.nms_iou, .55)
+        self.assertEqual(pilot.max_objects, 50)
         self.assertEqual(pilot.batch_size, 2)
+        self.assertEqual(pilot.chunk_seconds, 60)
         self.assertEqual(pilot.split, "train")
-        extract = pipeline.parse_args(["extract", "--sessions", "55"])
+        self.assertIsNone(pilot.hf_repo)
+        self.assertFalse(pilot.keep_local)
+        extract = pipeline.parse_args(["extract", "--sessions", "55", "--hf-repo", "user/comind-sgg"])
         self.assertEqual(extract.sessions, 55)
+        self.assertEqual(extract.hf_repo, "user/comind-sgg")
         self.assertFalse(extract.geometry_only)
-        for field in ("weights", "imgsz", "confidence", "max_objects", "batch_size"):
+        for field in ("weights", "imgsz", "confidence", "nms_iou", "max_objects", "batch_size", "chunk_seconds"):
             self.assertEqual(getattr(extract, field), getattr(pilot, field))
 
 

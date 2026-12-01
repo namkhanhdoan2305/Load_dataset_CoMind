@@ -33,13 +33,13 @@ TEXT_ENCODER_SHA256 = "a67804d1b0f07b8b9a20c1761ec0847f34660f5fa338ec70e8f3fce68
 DEFAULT_SETTINGS = {
     "weights": "yoloe-11l-seg.pt",
     "input_size": 1280,
-    "detection_threshold": 0.05,
-    "max_objects": 100,
+    "detection_threshold": 0.10,
+    "max_objects": 50,
     "batch_size": 2,
     "device": "0",
     "half": True,
     "semantic": True,
-    "nms_iou": 0.7,
+    "nms_iou": 0.55,
     "agnostic_nms": True,
 }
 

@@ -7,6 +7,7 @@ import hashlib
 import json
 import math
 from pathlib import Path
+import shutil
 import time
 
 from . import download, source
@@ -258,15 +259,27 @@ def extract_recording(args, target, work, rid, settings, model, deadline, status
     return True
 
 
-def run_extraction(args, target, work, ids, settings, model, deadline):
+def run_extraction(args, target, work, ids, settings, model, deadline, hf_store=None):
     ensure_settings(target, settings)
     download.write_json_atomic(target / "yoloe-model-info.json", model.info)
+    # All labels are supervision records; they are never passed into perception.
+    download.split_annotations([{"url_id": rid} for rid in ids], target)
+
+    remote_completed, remote_partial = set(), set()
+    if hf_store is not None:
+        remote_completed, remote_partial = hf_store.sync_initial_state(target, settings)
+
     previous_path = target / "sgg-status.json"
     previous = json.loads(previous_path.read_text()) if previous_path.exists() else {}
     status = batch_status(ids, args.split, args.seed, previous)
+    for rid in ids:
+        if rid in remote_completed and rid not in status["completed"]:
+            status["completed"].append(rid)
     save_status(target, status)
-    # All labels are supervision records; they are never passed into perception.
-    download.split_annotations([{"url_id": rid} for rid in ids], target)
+    if hf_store is not None:
+        hf_store.upload_root_metadata(target)
+
+    keep_local = getattr(args, "keep_local", False)
     try:
         for index, rid in enumerate(ids, 1):
             if time.monotonic() >= deadline:
@@ -277,18 +290,42 @@ def run_extraction(args, target, work, ids, settings, model, deadline):
             save_status(target, status)
             try:
                 review_required = args.retry_review and rid in status["needs_review"]
+                if rid in remote_completed and not review_required:
+                    print(f"Verified on Hugging Face ({hf_store.repo_id}); skipping GPU extraction.", flush=True)
+                    status["failed"].pop(rid, None)
+                    continue
                 if (rid in status["completed"] and not review_required
                         and completed_recording(target, rid, settings)):
                     print("Verified previous output; skipping GPU extraction.", flush=True)
                     status["failed"].pop(rid, None)
+                    if hf_store is not None and rid not in remote_completed:
+                        hf_store.upload_recording(target, rid, complete=True)
+                        remote_completed.add(rid)
+                        if not keep_local:
+                            shutil.rmtree(target / "recordings" / rid, ignore_errors=True)
                     continue
                 if rid in status["completed"]:
                     status["completed"].remove(rid)
+                if hf_store is not None and rid in remote_partial and not (target / "recordings" / rid / "graphs").exists():
+                    print(f"Restoring partial checkpoint for {rid} from {hf_store.repo_id}...", flush=True)
+                    hf_store.restore_partial(target, rid)
                 if not extract_recording(args, target, work, rid, settings, model, deadline, status):
+                    if hf_store is not None and (target / "recordings" / rid).is_dir():
+                        print(f"Uploading partial checkpoint for {rid} to {hf_store.repo_id}...", flush=True)
+                        hf_store.upload_recording(target, rid, complete=False)
+                        if not keep_local:
+                            shutil.rmtree(target / "recordings" / rid, ignore_errors=True)
                     status["state"] = "budget_reached"
                     break
                 status["completed"].append(rid)
                 status["failed"].pop(rid, None)
+                save_status(target, status)
+                if hf_store is not None:
+                    print(f"Uploading {rid} to Hugging Face ({hf_store.repo_id})...", flush=True)
+                    hf_store.upload_recording(target, rid, complete=True)
+                    remote_completed.add(rid)
+                    if not keep_local:
+                        shutil.rmtree(target / "recordings" / rid, ignore_errors=True)
                 print(f"COMPLETE {rid}", flush=True)
             except (MemoryError, PermissionError):
                 raise
@@ -316,6 +353,11 @@ def run_extraction(args, target, work, ids, settings, model, deadline):
         raise
     finally:
         save_status(target, status)
+        if hf_store is not None:
+            try:
+                hf_store.upload_status(target, message=f"Update sgg-status ({status['state']})")
+            except Exception as hf_exc:
+                print(f"Warning: failed to sync sgg-status.json to HF: {hf_exc}", flush=True)
         print(f"Completed {len(status['completed'])}/{len(status['recordings'])}; "
               f"pending {len(status['pending'])}; review {len(status['needs_review'])}. "
               f"Status: {target / 'sgg-status.json'}", flush=True)
@@ -336,13 +378,18 @@ def parse_args(argv=None):
     parser.add_argument("--weights", default=DEFAULT_SETTINGS["weights"])
     parser.add_argument("--imgsz", type=int, default=DEFAULT_SETTINGS["input_size"])
     parser.add_argument("--confidence", type=float, default=DEFAULT_SETTINGS["detection_threshold"])
+    parser.add_argument("--nms-iou", type=float, default=DEFAULT_SETTINGS["nms_iou"])
     parser.add_argument("--max-objects", type=int, default=DEFAULT_SETTINGS["max_objects"])
     parser.add_argument("--batch-size", type=int, default=DEFAULT_SETTINGS["batch_size"])
+    parser.add_argument("--chunk-seconds", type=int, default=60)
     parser.add_argument("--device", default="0", help="CUDA device index")
     parser.add_argument("--fp32", action="store_true")
     parser.add_argument("--geometry-only", action="store_true", help="Omit REACT++ semantic edges")
     parser.add_argument("--max-hours", type=float, default=5.)
     parser.add_argument("--keep-videos", action="store_true")
+    parser.add_argument("--hf-repo", default=None, help="Optional Hugging Face dataset repo '<owner>/<name>' for resumable sync")
+    parser.add_argument("--hf-public", action="store_true", help="Create Hugging Face dataset repo as public (default private)")
+    parser.add_argument("--keep-local", action="store_true", help="Keep local recording folders after verified HF upload")
     parser.add_argument("--retry-review", action="store_true", help="Re-export sessions with modality review flags")
     parser.add_argument("--dry-run", action="store_true", help="Read manifests without downloading payloads/model")
     parser.add_argument("--base-url", default=source.DEFAULT_BASE_URL)
@@ -352,11 +399,12 @@ def parse_args(argv=None):
             parser.error("The detector-design pilot uses training recordings only.")
         if args.sessions is None:
             args.sessions = 3
-    for name in ("imgsz", "max_objects", "batch_size", "pilot_samples"):
+    for name in ("imgsz", "max_objects", "batch_size", "pilot_samples", "chunk_seconds"):
         if getattr(args, name) <= 0:
             parser.error(f"--{name.replace('_', '-')} must be positive")
-    if not 0 < args.confidence < 1 or not math.isfinite(args.max_hours) or args.max_hours <= 0:
-        parser.error("--confidence must be in (0,1), --max-hours must be positive and finite")
+    if (not 0 < args.confidence < 1 or not 0 < args.nms_iou <= 1
+            or not math.isfinite(args.max_hours) or args.max_hours <= 0):
+        parser.error("--confidence must be in (0,1), --nms-iou in (0,1], --max-hours must be positive and finite")
     return args
 
 
@@ -371,6 +419,11 @@ def main(argv=None):
         raise ValueError("Use separate output and temporary video directories.")
     target.mkdir(parents=True, exist_ok=True)
     work.mkdir(parents=True, exist_ok=True)
+    hf_store = None
+    if args.hf_repo:
+        from .hf_sync import HFCheckpointStore
+        hf_store = HFCheckpointStore(args.hf_repo, private=not args.hf_public)
+        hf_store.ensure_repo()
     deadline = time.monotonic() + args.max_hours * 3600
     source.write_split_files(str(target))
     download_annotations(target, args.base_url)
@@ -381,9 +434,9 @@ def main(argv=None):
                 "backend": "yoloe_hybrid" if semantic else "yoloe_geometry",
                 "weights": args.weights, "input_size": args.imgsz,
                 "batch_size": args.batch_size, "detection_threshold": args.confidence,
-                "max_objects": args.max_objects, "device": args.device,
+                "nms_iou": args.nms_iou, "max_objects": args.max_objects, "device": args.device,
                 "half": not (args.fp32 or args.device.lower() == "cpu"), "semantic": semantic,
-                "graph_fps": 5, "tracking_fps": 5, "chunk_seconds": 10,
+                "graph_fps": 5, "tracking_fps": 5, "chunk_seconds": args.chunk_seconds,
                 "geometry_neighbors": 4, "geometry_radius": .35,
                 "vocabulary": vocabulary}
     model = Perception(settings, vocabulary["classes"])
@@ -401,7 +454,7 @@ def main(argv=None):
     else:
         ensure_settings(target, settings)
         download.write_json_atomic(target / "vocabulary.json", vocabulary)
-        run_extraction(args, target, work, ids, settings, model, deadline)
+        run_extraction(args, target, work, ids, settings, model, deadline, hf_store=hf_store)
 
 
 if __name__ == "__main__":

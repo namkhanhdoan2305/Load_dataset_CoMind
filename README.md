@@ -19,23 +19,25 @@ Alternatively, use a terminal with CUDA-enabled PyTorch and torchvision:
 git clone https://github.com/namkhanhdoan2305/Load_dataset_CoMind.git
 cd Load_dataset_CoMind
 python -m pip install -r requirements-hybrid.txt
-python -u run.py extract --split all --target /kaggle/working/CoMind_YOLOE_L --work-dir /tmp/comind-yoloe-work --max-hours 11.5
+export HF_TOKEN=hf_xxx
+python -u run.py extract --split all --hf-repo <owner>/<repo> --target /kaggle/working/CoMind_YOLOE_L --work-dir /tmp/comind-yoloe-work --max-hours 11.5
 ```
 
+* `--hf-repo <owner>/<repo>` enables multi-session resumable checkpointing on Hugging Face Hub (`private` by default, use `--hf-public` for public). Each completed recording (and partial progress if `--max-hours` is reached) is committed atomically and removed locally (unless `--keep-local` is passed), keeping Kaggle disk usage minimal.
 * `--split train` (default), `test`, or `all` selects official recording IDs.
   Omitting `--sessions` extracts the entire selected split. A seeded prefix
   (e.g. 1 or 3 sessions) can be used before a full run with the same split/seed.
 * `--geometry-only` skips REACT++ (use base requirements only).
   Hybrid mode adds semantic relation hypotheses from REACT++ matched to YOLOE
   nodes with unambiguous overlap. It never adds REACT++ detections as nodes.
-* Default: YOLOE-11-L, 1280 px, confidence 0.05, at most 100 proposals,
-  class-agnostic NMS IoU 0.70, batch 2, 5 Hz observations, GPU FP16.
-  Use `--batch-size 1` if GPU memory is limited; use a fresh output directory
+* Default: YOLOE-11-L, 1280 px, confidence 0.10, at most 50 proposals,
+  class-agnostic NMS IoU 0.55, batch 2, 5 Hz observations, chunk 60s, GPU FP16.
+  Use `--batch-size 1` if GPU memory is limited; use a fresh output directory / HF repo
   when changing extraction settings. No per-object CLIP image encoder or segmentation masks.
 * `--dry-run` inspects the source manifests without downloading videos or
   instantiating models. `--keep-videos` retains downloaded videos under the
   work directory; otherwise a video is removed only after its graph is committed.
-* Restart with the same output path, split, seed, model and settings to resume.
+* Restart with the same `--hf-repo` (or output path), split, seed, model and settings to resume.
   Keep the output on persistent storage (e.g. Colab Drive, or save Kaggle
   notebook output and copy it into a writable directory before resuming).
   A runtime/library version change can invalidate the extraction identity.

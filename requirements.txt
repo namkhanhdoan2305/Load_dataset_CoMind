@@ -7,3 +7,4 @@ clip @ git+https://github.com/ultralytics/CLIP.git@7ffa84b3bfa40c42ecc1c77147a85
 numpy>=1.26,<3
 scipy>=1.10,<2
 opencv-python>=4.10,<5
+huggingface-hub>=0.34,<3
